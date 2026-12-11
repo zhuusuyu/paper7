@@ -1,0 +1,2 @@
+checkpoint,total_steps,episode,window_episodes,success_rate_100,collision_rate_100,timeout_rate_100,eval_episodes,eval_success_rate,eval_collision_rate,eval_timeout_rate
+step_180000.pt,180000,836,100,0.78,0.22,0.0,20,1.0,0.0,0.0

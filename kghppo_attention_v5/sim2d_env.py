@@ -248,6 +248,102 @@ class Sim2DEnv:
             self.viewer.close()
 
 
+class IdealSubgoalExecutor:
+    """Rotate, then translate a disk; sense only along the realized motion."""
+    name = 'ideal'
+
+    def __init__(self,v_reference,w_reference,observation_interval=.2,radius=.105):
+        self.v_reference,self.w_reference = v_reference,w_reference
+        self.observation_interval,self.radius = observation_interval,radius
+
+    @staticmethod
+    def first_collision(start,end,walls,radius):
+        delta = end-start
+        length2 = float(delta@delta)
+        if length2 == 0.:
+            return 0. if wall_distance(start,walls) <= radius else math.inf
+        # A disk-expanded box is the union of two strips and its four corner disks.
+        lower = np.concatenate((walls[:,:2]-[radius,0],walls[:,:2]-[0,radius]))
+        upper = np.concatenate((walls[:,2:]+[radius,0],walls[:,2:]+[0,radius]))
+        nonzero = abs(delta)>1e-14
+        inverse = np.divide(1.,delta,out=np.zeros(2),where=nonzero)
+        a,b = (lower-start)*inverse,(upper-start)*inverse
+        inside = (start>=lower)&(start<=upper)
+        entry = np.where(nonzero,np.minimum(a,b),np.where(inside,-np.inf,np.inf)).max(-1)
+        exit_ = np.where(nonzero,np.maximum(a,b),np.where(inside,np.inf,-np.inf)).min(-1)
+        box = np.where((exit_>=np.maximum(entry,0))&(entry<=1),np.maximum(entry,0),np.inf).min()
+        corners = np.concatenate((walls[:,:2],walls[:,2:],walls[:,[0,3]],walls[:,[2,1]]))
+        offset = start-corners
+        b = offset@delta
+        c = (offset**2).sum(-1)-radius**2
+        discriminant = b*b-length2*c
+        roots = (-b-np.sqrt(np.maximum(discriminant,0)))/length2
+        roots = np.where(c<=0,0.,roots)
+        circle = np.where((discriminant>=0)&(roots>=0)&(roots<=1),roots,np.inf).min()
+        return float(min(box,circle))
+
+    def execute(self,env,subgoal,mapping,space=None,exact=False):
+        started = env.sim_time
+        horizon = env.timeout_steps*env.action_duration
+        remaining = max(horizon-started,0.)
+        start = env.position.copy()
+        delta = np.asarray(subgoal)-start
+        distance = float(np.linalg.norm(delta))
+        heading = math.atan2(delta[1],delta[0]) if distance>1e-12 else env.yaw
+        turn = (heading-env.yaw+math.pi)%(2*math.pi)-math.pi
+        rotation_time = abs(turn)/self.w_reference
+        env.velocity = np.zeros(2)
+        if rotation_time>0.:
+            spent = min(rotation_time,remaining)
+            env.yaw = (env.yaw+turn*(spent/rotation_time)+math.pi)%(2*math.pi)-math.pi
+            env.sim_time += spent
+            env.steps = env.sim_time/env.action_duration
+            env.state,env.info = env._observe(False)
+            mapping.observe(env.ranges,env.position,env.yaw)
+            if env.info['reached'] or env.info['collision'] or spent>=remaining:
+                remaining = 0.
+            else:
+                remaining -= spent
+        if remaining>0. and distance>1e-12:
+            direction = delta/distance
+            travel = min(distance,remaining*self.v_reference)
+            end = start+direction*travel
+            collision_fraction = self.first_collision(start,end,env.walls,self.radius)
+            collision_distance = travel*collision_fraction
+            # Stop at first entry into the final goal region, even if a bin overshoots it.
+            relative = start-env.goal_xy
+            projection = float(relative@direction)
+            discriminant = projection**2-float(relative@relative)+.1**2
+            goal_distance = math.inf
+            if discriminant>=0.:
+                entry = -projection-math.sqrt(discriminant)
+                if 0.<=entry<=travel:
+                    goal_distance = min(entry+1e-8,travel)
+            hit = collision_distance <= min(travel,goal_distance)
+            stop = max(0.,collision_distance-1e-6) if hit else min(travel,goal_distance)
+            samples = np.r_[np.arange(self.observation_interval,stop,self.observation_interval),stop]
+            previous = 0.
+            for travelled in samples:
+                env.position = start+direction*travelled
+                env.path_length += travelled-previous
+                env.sim_time += (travelled-previous)/self.v_reference
+                previous = travelled
+                env.steps = env.sim_time/env.action_duration
+                env.trajectory.append(env.position.copy())
+                env.state,env.info = env._observe(hit and travelled==stop)
+                mapping.observe(env.ranges,env.position,env.yaw)
+                if env.info['reached'] or env.info['collision']:
+                    break
+        # Clamp roundoff at the physical time limit, not motion beyond that limit.
+        if env.sim_time>=horizon-1e-9 and not (env.info['reached'] or env.info['collision']):
+            env.sim_time,env.steps = horizon,float(env.timeout_steps)
+            env.info.update(timeout=True,outcome='timeout')
+        duration = env.sim_time-started
+        env.info.update(sim_time=env.sim_time,sim_duration=duration,step=env.steps)
+        reason = env.info['outcome'] if env.info['outcome']!='running' else 'subgoal_reached'
+        return dict(duration=duration,equivalent_low_steps=duration/env.action_duration,reason=reason)
+
+
 class NavigationViewer:
     """Rendering consumes cached public observations and Teacher results only."""
     def __init__(self):
@@ -323,11 +419,13 @@ class NavigationViewer:
         self.route.set_data(route[:,1],route[:,0])
         self.teacher.set_data(point[:,1],point[:,0])
         reward = '{:+.4f}'.format(info['segment_reward']) if 'segment_reward' in info else 'pending'
-        self.text.set_text('step={}  final={:.3f}m  subgoal={:.3f}m\nsegment={}  elapsed={:.2f}s  no progress={:.2f}s / limit={:.2f}s\nreason={}  reward={}  teacher={}\nStudent={}  Teacher={}  executed={}  lambda={:.4f}'.format(
+        self.text.set_text('step={}  final={:.3f}m  subgoal={:.3f}m\nsegment={}  elapsed={:.2f}s  no progress={:.2f}s / limit={:.2f}s\nreason={}  reward={}  teacher={}\nNeural={}  Knowledge={}  Fused={}  executed={}\nfusion={} alpha={:.3f} valid={} coverage={:.2f} spread={:.3f} lambda={:.4f}'.format(
             env.steps, info['distance'], info.get('subgoal_distance',float(np.linalg.norm(env.subgoal_xy-env.position))),
             info.get('segment_steps',0), info.get('segment_elapsed',0.), info.get('no_progress_time',0.),
             info.get('segment_time_limit',0.), info.get('subgoal_reason','reset'),reward,info.get('teacher_reason','not_used'),
-            info.get('student_action','-'),info.get('teacher_action','-'),info.get('executed_action','-'),info.get('lambda_value',0.)))
+            info.get('neural_greedy','-'),info.get('knowledge_greedy','-'),info.get('fused_greedy','-'),info.get('executed_action','-'),
+            info.get('fusion_mode','-'),info.get('alpha',0.),info.get('knowledge_valid',False),info.get('route_coverage',0.),
+            info.get('score_spread',0.),info.get('lambda_value',0.)))
         self.figure.canvas.draw_idle()
         self.figure.canvas.flush_events()
 

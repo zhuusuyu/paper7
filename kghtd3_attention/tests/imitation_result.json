@@ -1,0 +1,418 @@
+{
+  "version": 3,
+  "actor_objective": "0.5*(normalized radial MSE + 1-cosine); no RL",
+  "samples": 64,
+  "fixed_tasks": 80,
+  "pool_samples": 165,
+  "updates": 2000,
+  "device": "cpu",
+  "initial": {
+    "mean_error_m": 1.869868516921997,
+    "median_error_m": 1.6151199340820312,
+    "p95_error_m": 5.036173915863036,
+    "max_error_m": 5.353375434875488,
+    "mean_angle_error_deg": 53.438934326171875,
+    "safe_proposals": 33,
+    "finite": true
+  },
+  "final": {
+    "mean_error_m": 0.12106937170028687,
+    "median_error_m": 0.08005546778440475,
+    "p95_error_m": 0.3229221716523166,
+    "max_error_m": 0.6761958599090576,
+    "mean_angle_error_deg": 1.499450445175171,
+    "safe_proposals": 53,
+    "finite": true
+  },
+  "fit_acceptance_passed": false,
+  "wall_seconds": 112.69576458097436,
+  "route_samples": 42,
+  "near_wall_samples": 28,
+  "tasks": [
+    {
+      "scenario": "dead_end",
+      "seed": 9100001,
+      "segment": 0,
+      "min_scan": 0.3930635452270508
+    },
+    {
+      "scenario": "dead_end",
+      "seed": 9100006,
+      "segment": 0,
+      "min_scan": 0.3044835031032562
+    },
+    {
+      "scenario": "dead_end",
+      "seed": 9100006,
+      "segment": 1,
+      "min_scan": 0.21277563273906708
+    },
+    {
+      "scenario": "narrow",
+      "seed": 9100009,
+      "segment": 0,
+      "min_scan": 0.3796009123325348
+    },
+    {
+      "scenario": "narrow",
+      "seed": 9100009,
+      "segment": 1,
+      "min_scan": 0.27965834736824036
+    },
+    {
+      "scenario": "narrow",
+      "seed": 9100009,
+      "segment": 2,
+      "min_scan": 0.2867625653743744
+    },
+    {
+      "scenario": "dead_end",
+      "seed": 9100011,
+      "segment": 0,
+      "min_scan": 0.34044787287712097
+    },
+    {
+      "scenario": "dead_end",
+      "seed": 9100011,
+      "segment": 1,
+      "min_scan": 0.24931056797504425
+    },
+    {
+      "scenario": "narrow",
+      "seed": 9100014,
+      "segment": 0,
+      "min_scan": 0.2809721827507019
+    },
+    {
+      "scenario": "narrow",
+      "seed": 9100014,
+      "segment": 1,
+      "min_scan": 0.18331316113471985
+    },
+    {
+      "scenario": "u_wall",
+      "seed": 9100015,
+      "segment": 1,
+      "min_scan": 0.2215026617050171
+    },
+    {
+      "scenario": "u_wall",
+      "seed": 9100015,
+      "segment": 2,
+      "min_scan": 0.26733410358428955
+    },
+    {
+      "scenario": "dead_end",
+      "seed": 9100016,
+      "segment": 0,
+      "min_scan": 0.37712687253952026
+    },
+    {
+      "scenario": "dead_end",
+      "seed": 9100016,
+      "segment": 1,
+      "min_scan": 0.2748090624809265
+    },
+    {
+      "scenario": "dead_end",
+      "seed": 9100016,
+      "segment": 2,
+      "min_scan": 0.3617531359195709
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100017,
+      "segment": 2,
+      "min_scan": 0.3411886394023895
+    },
+    {
+      "scenario": "narrow",
+      "seed": 9100019,
+      "segment": 1,
+      "min_scan": 0.21179917454719543
+    },
+    {
+      "scenario": "door",
+      "seed": 9100023,
+      "segment": 2,
+      "min_scan": 0.1881609559059143
+    },
+    {
+      "scenario": "narrow",
+      "seed": 9100024,
+      "segment": 1,
+      "min_scan": 0.22365912795066833
+    },
+    {
+      "scenario": "u_wall",
+      "seed": 9100025,
+      "segment": 1,
+      "min_scan": 0.21969711780548096
+    },
+    {
+      "scenario": "u_wall",
+      "seed": 9100025,
+      "segment": 2,
+      "min_scan": 0.3122066855430603
+    },
+    {
+      "scenario": "dead_end",
+      "seed": 9100026,
+      "segment": 1,
+      "min_scan": 0.22276493906974792
+    },
+    {
+      "scenario": "dead_end",
+      "seed": 9100026,
+      "segment": 2,
+      "min_scan": 0.27521830797195435
+    },
+    {
+      "scenario": "door",
+      "seed": 9100028,
+      "segment": 2,
+      "min_scan": 0.2739870250225067
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100002,
+      "segment": 1,
+      "min_scan": 1.6040151119232178
+    },
+    {
+      "scenario": "door",
+      "seed": 9100003,
+      "segment": 1,
+      "min_scan": 1.2208402156829834
+    },
+    {
+      "scenario": "door",
+      "seed": 9100003,
+      "segment": 2,
+      "min_scan": 1.162428617477417
+    },
+    {
+      "scenario": "u_wall",
+      "seed": 9100005,
+      "segment": 1,
+      "min_scan": 1.3498516082763672
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100007,
+      "segment": 1,
+      "min_scan": 1.4064112901687622
+    },
+    {
+      "scenario": "door",
+      "seed": 9100008,
+      "segment": 1,
+      "min_scan": 1.4107569456100464
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100012,
+      "segment": 1,
+      "min_scan": 1.6108026504516602
+    },
+    {
+      "scenario": "door",
+      "seed": 9100013,
+      "segment": 1,
+      "min_scan": 1.218187689781189
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100017,
+      "segment": 1,
+      "min_scan": 1.599095106124878
+    },
+    {
+      "scenario": "door",
+      "seed": 9100018,
+      "segment": 1,
+      "min_scan": 1.4152394533157349
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100022,
+      "segment": 1,
+      "min_scan": 1.5952894687652588
+    },
+    {
+      "scenario": "door",
+      "seed": 9100023,
+      "segment": 1,
+      "min_scan": 1.421041488647461
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100027,
+      "segment": 1,
+      "min_scan": 1.3907586336135864
+    },
+    {
+      "scenario": "door",
+      "seed": 9100028,
+      "segment": 1,
+      "min_scan": 1.4120638370513916
+    },
+    {
+      "scenario": "u_wall",
+      "seed": 9100030,
+      "segment": 1,
+      "min_scan": 1.291900873184204
+    },
+    {
+      "scenario": "dead_end",
+      "seed": 9100031,
+      "segment": 1,
+      "min_scan": 0.2357940375804901
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100032,
+      "segment": 1,
+      "min_scan": 1.6064690351486206
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100032,
+      "segment": 2,
+      "min_scan": 0.3351763188838959
+    },
+    {
+      "scenario": "door",
+      "seed": 9100033,
+      "segment": 1,
+      "min_scan": 1.210995078086853
+    },
+    {
+      "scenario": "dead_end",
+      "seed": 9100036,
+      "segment": 1,
+      "min_scan": 0.19294217228889465
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100037,
+      "segment": 1,
+      "min_scan": 1.6018779277801514
+    },
+    {
+      "scenario": "door",
+      "seed": 9100038,
+      "segment": 1,
+      "min_scan": 1.4148149490356445
+    },
+    {
+      "scenario": "door",
+      "seed": 9100038,
+      "segment": 2,
+      "min_scan": 0.6224391460418701
+    },
+    {
+      "scenario": "narrow",
+      "seed": 9100039,
+      "segment": 1,
+      "min_scan": 0.2139662653207779
+    },
+    {
+      "scenario": "u_wall",
+      "seed": 9100000,
+      "segment": 0,
+      "min_scan": 0.8220335245132446
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100002,
+      "segment": 0,
+      "min_scan": 1.86305832862854
+    },
+    {
+      "scenario": "door",
+      "seed": 9100003,
+      "segment": 0,
+      "min_scan": 1.8584206104278564
+    },
+    {
+      "scenario": "u_wall",
+      "seed": 9100005,
+      "segment": 0,
+      "min_scan": 0.8205158114433289
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100007,
+      "segment": 0,
+      "min_scan": 1.8586585521697998
+    },
+    {
+      "scenario": "door",
+      "seed": 9100008,
+      "segment": 0,
+      "min_scan": 1.8644331693649292
+    },
+    {
+      "scenario": "u_wall",
+      "seed": 9100010,
+      "segment": 0,
+      "min_scan": 0.8085067868232727
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100012,
+      "segment": 0,
+      "min_scan": 1.8600876331329346
+    },
+    {
+      "scenario": "door",
+      "seed": 9100013,
+      "segment": 0,
+      "min_scan": 1.8502527475357056
+    },
+    {
+      "scenario": "u_wall",
+      "seed": 9100015,
+      "segment": 0,
+      "min_scan": 0.8122410774230957
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100017,
+      "segment": 0,
+      "min_scan": 1.8527590036392212
+    },
+    {
+      "scenario": "door",
+      "seed": 9100018,
+      "segment": 0,
+      "min_scan": 1.8514119386672974
+    },
+    {
+      "scenario": "narrow",
+      "seed": 9100019,
+      "segment": 0,
+      "min_scan": 0.506706178188324
+    },
+    {
+      "scenario": "u_wall",
+      "seed": 9100020,
+      "segment": 0,
+      "min_scan": 0.8123350143432617
+    },
+    {
+      "scenario": "rooms",
+      "seed": 9100022,
+      "segment": 0,
+      "min_scan": 1.8586701154708862
+    },
+    {
+      "scenario": "door",
+      "seed": 9100023,
+      "segment": 0,
+      "min_scan": 1.8509600162506104
+    }
+  ],
+  "note": "Fixed-data supervised fit only; not held-out performance or navigation success"
+}

@@ -1,131 +1,185 @@
-# Frontier/Dijkstra 监督 DDQN + 冻结 PPO-Attention
+# V5：Frontier/Dijkstra 路线知识自适应融合 DDQN
 
-本目录的新高层只有地图 CNN、状态 MLP 和 Dueling 双头。Student 独立 ε-greedy 选子目标；训练期 Teacher 只提供动作标签，通过辅助损失帮助学习。Teacher 不接管动作、不融合 Q、不修改奖励。正常评估和 Gazebo 部署不创建 Teacher、不运行策略用 Frontier/Dijkstra。
+高层由原神经 Dueling Double DQN 和一个小型融合门控组成。FrontierTeacher 从**机器人自己观测的地图**产生225个候选的路线评分，知识参与训练与评估选点。默认 `adaptive + teacher-rollout on + teacher-ce off`，损失仅为融合Q上的TD损失。
 
-修改前的完整六个 Python 文件、README 和 launch 在 `legacy_high/`；`legacy_high/runs -> ../runs` 复用原模型，不复制或删除原运行记录。新旧高层权重不兼容。
+低层 PPO-Attention、Ideal执行器、PPO执行方式、场景、225动作、安全Mask和奖励保持原实现。训练执行仍使用Ideal；周期评估改用原先训练好的冻结PPO低层。进程启动时加载一次`runs/attention_paper/step_180000.pt`，四个低层模块全部冻结，仅用于PPO执行，不参与Ideal训练动作生成。**Ideal结果只反映高层与理想执行器，不能代替冻结PPO的联合导航结果。**
 
 ## 运行
 
-使用安装了 NumPy、PyTorch、TensorBoard 的 Python 环境；窗口另需 Matplotlib/Tk。Gazebo 还需要现有 ROS1 依赖。
+依赖 NumPy、PyTorch、TensorBoard；窗口另需Matplotlib/Tk，Gazebo需要原ROS1依赖。
 
 ```bash
 cd /home/hnu/turtlebot3_ws/src/paper_7/kghppo_attention_v5
 
-# 默认：20 万训练交互步，每万步保存后评估 20 个固定验证任务
-python main.py --device cuda --render on
+# 主方法：20万次高层决策，Ideal训练；每10000决策保存后用冻结PPO评估20回合
+python main.py --device cuda --render off
 
-# 相同输入、网络和更新预算，无知识监督消融
-python main.py --device cuda --guidance off --render off
+# 固定融合：alpha=0.4；仍默认开启早期Teacher示范，关闭CE
+python main.py --device cuda --fusion-mode fixed
 
-# 恢复新版训练；seed/scenario/timeout 需与原运行一致
-python main.py --device cuda --checkpoint runs/frontier_ddqn_<时间>/last.pt
+# 自适应融合，但不让Teacher覆盖动作：可单独检验融合的作用
+python main.py --device cuda --fusion-mode adaptive --teacher-rollout off
 
-# 纯 Student 验证；trace 保存实际选点
-python main.py --mode eval --device cuda --checkpoint runs/frontier_ddqn_<时间>/last.pt \
-  --eval-episodes 20 --render on --trace on
+# 真正无知识基线：不实例化或调用规划器，无示范、无CE、无融合
+python main.py --device cuda --fusion-mode none
 
-# 独立 100 个固定 test 任务，五类各 20 个
-python main.py --mode eval --device cuda --checkpoint runs/frontier_ddqn_<时间>/last.pt --eval-suite test
+# 可选：无融合、有监督；这是独立消融，不是纯DDQN基线
+python main.py --device cuda --fusion-mode none --teacher-rollout on --teacher-ce on
 
-# 独立 Teacher 诊断，不用 Student 回退、不参与 Student 模型排名
-python main.py --mode eval --device cuda --eval-policy teacher --eval-episodes 20 --trace on
+# 可选：主方法额外加入原神经分支CE监督
+python main.py --device cuda --teacher-ce on
 
-# 原 V2 高层，原入口和旧权重通过备份独立运行
-cd legacy_high
-python main.py --mode eval --device cuda --checkpoint runs/<旧运行目录>/<旧模型>.pt
+# 完整恢复v4，总决策预算继续累计，保存的融合配置自动恢复
+python main.py --device cuda --checkpoint runs/frontier_fast_<时间>/last.pt
+
+# 默认PPO联合评估：自动使用checkpoint的融合模式；test为固定100任务
+python main.py --mode eval --device cuda --checkpoint runs/frontier_fast_<时间>/last.pt \
+  --eval-executor ppo --eval-suite test
+
+# 相同任务的Ideal / 冻结PPO配对评估
+python main.py --mode eval --device cuda --checkpoint runs/frontier_fast_<时间>/last.pt \
+  --eval-executor both --eval-suite test --trace on \
+  --low-checkpoint runs/attention_paper/step_180000.pt
+
+# 显式从旧FRONTIER_DDQN version3初始化神经online；不是恢复训练
+python main.py --device cuda --init-high-from-v3 runs/<旧实验>/high_050000.pt
 ```
 
-`eval.py` 仍是原低层 House 评估脚本，不是新版高层入口，内容未修改。新版高层评估使用 `main.py --mode eval`。
+不自动选取旧模型；已发散模型不适合作为默认初始化。`--init-high-from-v3`只迁移神经online权重，门控零初始化，Target重新同步；优化器、Replay和计数全新。终端明确打印迁移结果。它不能与`--checkpoint`或评估模式组合。
 
-## 状态和动作
+三个独立开关：`--fusion-mode none/fixed/adaptive`、`--teacher-rollout on/off`、`--teacher-ce on/off`。none默认关闭后二者，但允许显式开启监督实验。旧`--guidance on`等价于`adaptive/on/off`，`--guidance off`等价于`none/off/off`；旧别名与三个新开关同时显式出现时报错。
 
-高层普通状态 **3610 维**，以两个数组传递；225 维安全 Mask 单独传递：
+手动评估的`--eval-executor`默认也是`ppo`，可显式选择`ideal`或`both`进行对照；训练期间的周期评估固定用PPO。`--low-checkpoint`可指定原训练好的低层模型，缺失或不兼容会在加载边界报错。
 
-| 状态 | 形状 | 说明 |
-|---|---|---|
-| 在线观测图 | `int8[60,60]` | 未知 −1、自由 0、占用 1 |
-| 机器人状态 | `float32[10]` | x、y、sin(yaw)、cos(yaw)、goal_x、goal_y、v、w、精确终点槽位/224、槽位有效标记 |
-| 动作 Mask | `bool[225]` | 不计入普通状态 |
+正式评估始终ε=0、Teacher动作覆盖概率=0。**fixed/adaptive评估仍运行Frontier/Dijkstra及融合；只有none且关闭监督的基线才是不使用知识控制器的方法。**`--eval-policy student`沿用原参数名，这里表示没有Teacher强制覆盖动作，并不表示关闭融合。缺少必要知识控制器会报错；规划正常弃权才允许精确退回神经Q。
 
-地图固定 0.2 m/格，覆盖 `[-6,6)×[-6,6)`；行是 y、列是 x，格心为 −5.9 到 5.9。网络前位置除以 6，速度除以冻结低层的最大速度，其余不变。无精确替换时最后两维均为零。
+同执行器恢复需维持seed、scenario和timeout；学习及融合配置从checkpoint恢复，不允许通过恢复入口偷偷更换融合模式或示范/CE设置。周期验证使用独立Sim2D环境和冻结PPO，默认20回合，不启动Gazebo，不打断Ideal训练回合，不污染地图、Replay或训练随机序列。评估交互不计入20万训练决策。保存与评估间隔由`--eval-interval-high`控制，默认10000；正常结束额外保存评估一次，与周期节点重合则不重复。默认20万预算共20次周期评估。现有v4模型可以恢复，默认采用新的评估间隔和PPO执行器，无需转换模型。
 
-225 个动作维持原定义：15 个半径区间中心 `(i+0.5)×3.5/15`，15 个方向 `j×24°`，索引 `i×15+j`。普通候选要求半径严格大于 0.5 m。保持原 LiDAR **完整扫掠 0.15 m 安全圆盘**检查、传感器偏置和角度间隔余量。最终目标在原局部范围内且通过同一检查时替换最近槽位，并在状态中公开索引/有效性；Teacher、Replay 和执行都使用同一批候选。
+## 状态、网络与动作
 
-高层删除四帧、候选特征、VisitMemory、模糊知识、注意力和超网络。低层的 364 维单帧观测、网络、模糊、超网络及确定性动作完整保留。
-
-## 网络各层
-
-| 分支 | 逐层形状 |
+| 输入 | 形状与内容 |
 |---|---|
-| 地图 | `B×1×60×60 → Conv(1,16,k3,s2,p1) → B×16×30×30 → Conv(16,32,k3,s2,p1) → B×32×15×15 → Conv(32,64,k3,s2,p1) → B×64×8×8` |
-| 地图后半段 | `AdaptiveAvgPool(4×4) → B×1024 → FC128` |
-| 状态 | `B×10 → FC32` |
-| 拼接 | `B×160` |
-| Value | `160 → 128 → 1` |
-| Advantage | `160 → 128 → 225` |
+| 在线占据图 | int8[60,60]，未知−1、自由0、占用1 |
+| 机器人状态 | float32[10]：x,y,sin(yaw),cos(yaw),goal_x,goal_y,v,w,精确终点槽位/224,有效标记 |
+| 安全Mask | bool[225]，另行提供 |
 
-各隐藏层使用 ReLU。`Q = V + A − mean(A)`，优势均值对全部 225 个动作计算；安全 Mask 用于选动作、下一动作和教师 CE。
+普通状态共3610维。地图0.2 m/格，覆盖`[-6,6)²`，行y列x；格心−5.9到5.9。位置除以6，速度除以原上限；实际观测或任务越界明确报错，不裁剪历史。
 
-## 在线地图和 Teacher 数据流
+神经网络不变：
 
-1. 每回合重置地图。只用 LiDAR、位姿更新；雷达位于基座后 0.032 m，自由证据 −0.4、命中 +0.85，累计限幅 ±4。同帧同格只更新一次，命中优先；距离达到 `3.5−0.05 m` 视为无命中。
-2. 独立保存 seen。未 seen 才是未知；已 seen 且负证据为自由，证据为零或正值保守归占用。Teacher 只能获得公开三值快照、机器人状态、候选坐标和安全 Mask，不访问内部证据、真值几何、访问历史或隐藏参考点。
-3. 精确最终目标候选有效，直接返回 `direct_goal`。
-4. 否则在公开已知自由图中运行八邻接 Dijkstra。直行 0.2 m、对角 `0.2√2 m`，不走未知，不斜穿占用角。机器人所在格不可规划时弃权，不投影到其他格。
-5. 最终目标格已知可达，参考该目标，来源 `known_goal_route`。否则检测所有已知可达 Frontier：已知自由格的四邻域至少一格未知；不限制其距离必须小于 3.5 m。
-6. Frontier 按 `w_path*d_known + w_goal*Euclidean_to_goal − w_info*information_gain` 最小选取。信息收益为 1 m 半径内未知比例，分母只计窗口内格；默认权重 `(1,1,1)`。
-7. 从参考点反向 Dijkstra，取得距离场及参考路径。候选须原 Mask 有效、已知自由、与参考点连通；要求已知路径进展大于 0.05 m，并按 `进展 − 偏离参考路径的距离` 选正分最高者，偏离用点到路径线段的真实米制距离，并列按动作索引。
-8. 无可靠推荐返回标签 −1、valid=False 和原因：`robot_not_free`、`no_reachable_frontier`、`no_connected_safe_candidate` 或 `no_positive_progress`。不生成备用动作。
+- CNN：`1×60×60 → Conv16(k3,s2,p1) →16×30×30 → Conv32 →32×15×15 → Conv64 →64×8×8 → AdaptiveAvgPool4×4 →1024→128`，ReLU。
+- 状态MLP：`10→32`，ReLU。
+- 拼接160维，Value：`160→128→1`，Advantage：`160→128→225`；`Q_N=V+A−mean(A)`，原优势均值仍覆盖全部225动作。
+- 仅adaptive增加门控：`13→32→1`，ReLU/Sigmoid；最后线性层权重、偏置初始化为0。
 
-规划膨胀按**占用格心**间的欧氏距离 0.15 m 判断，不向上取整成额外 0.2 m 一圈。因此默认格距下不会额外封掉相邻格；这不是连续几何安全证明。Teacher 推荐最终仍受原连续扫掠 Mask 约束。Teacher 路线仅用于标签和训练显示，不输入 Student，也不分段直接交给低层。
+候选保持15个半径中心`(i+0.5)×3.5/15`、15个方向`j×24°`，索引`i×15+j`。普通候选严格大于0.5 m；保留完整扫掠0.15 m圆盘Mask、雷达可见性、后置传感器偏置以及动态精确终点替换。替换槽位公开在机器人状态中。
 
-参数集中在入口：`--frontier-weights w_path w_goal w_info`、`--teacher-deviation-weight 1`、`--teacher-min-progress 0.05`。
+`robot_profile.json`独立保存v_max=0.2、w_max=1.5、action_duration=0.2、原360束真实角度、量程3.5、雷达后置0.032、物理半径0.105。Ideal只读JSON；PPO加载边界核对配置，Actor/Critic/Fuzzy/Hypernetwork全部冻结，不修改低层归一化或确定性推理。
 
-## 学习和执行
+## 一套路线评分与三种有效性
 
-- Student 的实际动作始终独立 ε-greedy，随机时在有效动作中均匀采样。Replay 记录实际动作和实际执行结果；教师动作另存，不冒充真实动作。
-- Huber TD 采用 Double DQN：在线网络选下一有效动作，目标网络估值；折扣 `gamma^(k/25)`，k 是本段实际底层步数。
-- `L = L_TD + lambda(n)*L_K`。`L_K` 是有效动作上的温度 CE，只对有效教师标签取平均；默认对有效 Q 标准化，标准差停止梯度且最小为 1，温度为 1。无标签 batch 的知识损失为有限零。
-- `lambda(n)=0.5*max(1−max(n−warmup,0)/2000,0)`，n 为已完成高层决策数。默认 warmup=256；第一次更新仍为 0.5。λ=0 后不再生成标签，旧标签也不产生监督梯度。每组四次更新共用当前 λ。
-- 配置：`--lambda-initial 0.5 --lambda-decay-decisions 2000 --teacher-temperature 1`；关闭 Q 标准化用 `--teacher-q-normalization off`。
-- 默认 Replay 50000、batch64、每条经验4次更新、每200组学习同步目标网络、梯度上限0.5。训练预算20万底层交互步，评估交互另计。
-- 换点保留原到达、停滞、自适应时限、终点首次可见/接近事件；这些事件放在回合状态，不依赖 VisitMemory。
-- 奖励保持 `100*success −100*collision −0.1*k +5*真值最短距离改善`。Sim2D 的真值距离场仅用于奖励/SPL，Teacher/Student 不访问它。Gazebo 不构建该真值距离场。
-- 真正无安全动作时结束为 `no_safe_action`，额外罚 −100，不 bootstrap；成功/物理碰撞优先。此结果独立统计，不冒充超时或碰撞。reset 即无安全动作明确报初始化错误。
-- 成功/碰撞/受阻不 bootstrap；超时及保存节点截断保留真实下一状态并 bootstrap。保存节点立即切段、保存后评估，再 reset 新训练回合；未完成训练回合不计入窗口。
+`FrontierTeacher.evaluate(state, world, mask)`只读取公开三值图、机器人状态、同一次候选坐标及Mask。`recommend()`是其兼容包装，不维护第二套规划器，无隐藏参考点记忆。地图由LiDAR/Odometry累计，内部log-odds及仿真真值不提供给Teacher。
 
-## 模型、记录和可视化
+1. 精确终点安全直达时，所有安全候选都用几何进展评分：
+   `K_i=clip((|R-G|−|p_i-G|)/max(|p_i-R|,1e−6),−1,1)`。Teacher推荐优先精确终点，但不把知识改成one-hot，不对融合Q的几何并列人为指定优先级。
+2. 否则，在已知自由图上八邻接Dijkstra，禁止穿未知和斜穿墙角。最终目标已知可达时作为参考；否则从全部可达Frontier按`已知路径距离＋到最终目标的欧氏距离−信息收益`选参考，信息半径1 m。不限制参考Frontier必须在3.5 m内。
+3. 反向距离场给出候选到参考点距离。安全、已知自由且连通的候选评分：
+   `S_i=D_T(R)−D_T(p_i)−w_deviation×d(p_i,参考路径)`。
+   路径偏差为到路径线段的最短距离；评分保持米制，**保留负值，不除以候选距离**。未知或不可达候选route_valid=False，填0。
 
-新版模型标识 `FRONTIER_DDQN` version1，保存状态/地图规格、在线/目标网络、优化器、有效 Replay、训练计数、随机数状态、固定低层完整 checkpoint 及来源/hash。旧高层拒绝隐式迁移，低层加载接口不变。
+返回`RouteKnowledge`：scores[225]、route_valid[225]、valid、recommended_action、teacher_action_valid、reason、coverage、score_spread、best_progress、用于显示的view。
 
-Replay 两端地图用 uint8 存 `0/1/2`，采样时转回 `−1/0/1` 再转 float。机器人状态 float32，Mask bool，动作/标签 int16；不存路径或距离场。容量50000时两端地图约360 MB（十进制），全部 Replay 数组约388 MB；保存仅写有效样本。
+- `route_valid`：这个候选评分可靠。
+- `valid`：整组知识可用于融合。默认至少两个可靠安全动作、coverage≥0.1、可靠评分标准差≥0.001。
+- `teacher_action_valid`：有值得直接示范的动作。普通路线需进展>0.05 m且评分>0，再选最高评分、并列按动作索引；精确终点优先。
 
-训练目录 `runs/frontier_ddqn_<UTC>/`：
+融合有效而Teacher无正进展推荐、Teacher能推荐唯一精确终点而整组知识无效，均是正常情况。规划失败弃权，不投影障碍点、不重试、不读取真值补齐。
 
-- 每万步 `step_*.pt`，正常结束再写 `last.pt`；周期与最终重合时不重复评估。
-- `checkpoint_metrics.csv`：训练四种结果窗口、λ、更新数、Student验证成功率/SPL/路径等。按成功率、SPL、步数降序排列。
-- `eval_tasks_step_*.csv`：固定验证任务明细，validation seeds从5000000开始；test从7000000开始，默认100个。Teacher诊断单独保存 `teacher_diagnostic_*`，不进入模型排名。
-- TensorBoard：训练回报/四种结果率、Student评估统计、TD/CE/加权CE/λ、Teacher来源/弃权/有效率/Student一致率及更新计数。
-- `--trace on` 写逐段实际动作，训练额外写 Teacher 标签、来源和弃权原因。`config.json`、`progress.json`、`timing.json` 保存配置及计数。
-- `--render on`：x向上、y向左；绿星最终目标、紫三角实际子目标、橙线轨迹、灰格已知自由、黑格观测占用；训练中另显示青色 Teacher Frontier/参考路径、粉方框 Teacher推荐。普通评估这些教师图元为空。浅色墙体只是可视化真值背景，不输入策略。关窗继续训练。
+## 融合与DDQN
 
-## Gazebo
+神经均值μ_N、标准差σ_N仅统计安全动作。知识均值、标准差仅统计`安全Mask ∩ route_valid`；不可靠动作标准化知识严格置0。
 
-ROS通信和 `eval.py` 未修改。先手动启动对应场景及机器人，再运行高层：
+```text
+Khat = (K − mean_reliable(K)) / max(std_reliable(K), 0.1)  # 不可靠动作=0
+c_N = clamp(stopgrad(std_safe(Q_N)), 1, 10)
+Q_M = μ_N + (1−alpha)(Q_N−μ_N) + alpha*c_N*Khat
+```
+
+- none：完全返回原Q_N。
+- fixed：有效知识时alpha=0.4。
+- adaptive：有效知识时alpha=0.8×gate(context)，初始alpha=0.4。
+- 知识无效时显式返回原Q_N，逐元素精确相等；不对全False下一Mask运行argmax。
+
+门控13维上下文：归一化机器人10维＋coverage＋`score_spread/(1+score_spread)`＋`σ_N/(1+σ_N)`，全部停止梯度。知识和尺度统计不接收神经梯度；门控通过实际动作的TD损失学习。知识有效时保留安全动作Q均值，知识路线无效的动作仍可由神经分支选中，不额外缩小安全Mask。
+
+ε-greedy的贪心部分选Q_M，随机部分均匀选安全动作。当前TD取真实执行动作的Q_M；Online融合Q选下一动作，Target融合Q估值，使用同一份下一状态知识。目标同步同时复制神经网络和门控。
+
+默认Adam学习率1e−4，每条新经验更新1次，每200个有学习的高层决策同步Target；batch64、warmup256、gamma0.99、梯度上限0.5保持原配置。折扣仍为`gamma^(equivalent_low_steps/25)`。
+
+主方法只计算Huber TD。`--teacher-ce on`时额外对**原神经Q分支**计算Masked CE，不通过CE训练门控；沿用原有效Q标准化（标准差detach，下限1）、温度1、初始系数lambda_initial=0.5。无标签batch知识损失为有限零。
+
+## 示范退出与执行器
+
+预算默认200000次高层transition，评估不占训练预算。n为动作前已完成的累计决策：
+
+```text
+g(n) = 1                       n < 50000
+       (120000−n)/70000         50000 <= n < 120000
+       0                       n >= 120000
+p_teacher = g(n)                仅teacher-rollout on
+lambda_CE = 0.5*g(n)            仅teacher-ce on
+```
+
+Teacher有效时，早期可按p_teacher覆盖ε-greedy动作；无推荐时执行当前融合策略，记录回退。Replay action始终是真实执行动作。示范退出后不覆盖动作、可选CE也退出，但**fixed/adaptive知识控制器仍运行**。none且两个监督开关退出后停止生成标签。同一次采样和更新使用同一动作前n。
+
+Ideal保留先转向、再直线移动，默认0.15 m/s、1 rad/s；圆角几何膨胀0.105 m防止穿墙，沿实际行程每0.2 m及停止点采360束雷达，更新地图。未执行路段不产生观测。duration为转向＋移动时间，equivalent_low_steps=duration/0.2保留浮点。回合预算800×0.2=160 s；中途进入最终目标0.1 m区域即结束。PPO模式继续原到点/停滞/自适应时限/终点可见事件换点。
+
+奖励不变：`100*成功−100*碰撞−0.1*等效步数＋5*真值A*距离改善`。真值距离只作奖励和SPL统计。无安全动作独立记no_safe_action、罚−100且不bootstrap；成功/碰撞优先。超时和训练预算截断保留真实下一状态及bootstrap。
+
+## Replay、恢复和日志
+
+Replay容量50000；地图uint8、状态float32、Mask bool、动作/标签int16。新增两端评分float16、route_valid bool、整组有效标记和三项float32统计，不保存距离场或路径。采集与Replay统一使用**float16→float32后的同一评分**，有效性及评分标准差据此计算。新增知识字段约68.8 MB，完整预分配数组约456.3 MB（十进制，不含模型/优化器/临时batch）。
+
+下一知识在执行后从真实下一观测生成，并作为下一次选点的当前知识复用；reset清缓存。真正终止无需下一知识；截断保留知识用于bootstrap。更新只读Replay，不运行Dijkstra。当前快照缓存不构成隐藏Frontier anchor。
+
+示范开时沿用25%示范分区和混合采样，每条transition仅存一次，缺额从剩余经验补齐，batch内不重复；无示范时使用全容量统一环形Replay。
+
+新格式为`FRONTIER_FUSED_DDQN` version4，保存Online、Target、门控、Adam、Replay、配置、计数、机器人参数及随机数状态，不嵌入低层权重。旧高层不隐式续训。Ideal→PPO适配保留网络/优化器/全局计数，清空Ideal Replay，ε按新阶段退火；默认关闭示范与CE，融合仍沿用checkpoint。
+
+运行目录仍为`runs/frontier_fast_<UTC>/`，周期先保存再评估，最终last与最终节点不重复排名：
+
+- checkpoint_metrics.csv：`selection_metric=ppo`，按`ppo_integrated_success_rate`、`ppo_spl`、决策数降序排序；记录PPO评估回合数、碰撞/超时/受阻率及fusion_mode，不将联合成绩标成Ideal。
+- ppo_tasks_high_*.csv：周期PPO任务明细；validation seed从5000000，test从7000000。
+- trace：Teacher推荐、神经首选、知识最高分首选、融合首选、真实执行动作/来源、alpha、有效性、覆盖和分散程度、原/融合Q均值/标准差、时长和奖励等。
+- TensorBoard `fusion/*`：alpha采样值、batch均值/标准差/最小/最大值、知识可用率、路线覆盖、三种首选一致率、融合改变神经贪心的比例、实际由融合改变并执行的比例。
+- `stability/*`：原始/融合Q绝对最大值、TD目标绝对最大值、神经/门控裁剪前梯度范数、Q超过10000与数值有限标记；`loss/*`记录TD/可选CE。
+- 周期TensorBoard使用`eval/ppo_success_rate`、`eval/ppo_collision_rate`、`eval/ppo_timeout_rate`、`eval/ppo_no_safe_action_rate`、`eval/ppo_spl`及各场景PPO成功率；手动Ideal对照仍使用独立的`eval/ideal_*`。train/teacher/replay指标保留；teacher/demo_success_rate仅统计完整且全Teacher行为回合。
+- config、robot_profile、progress、timing记录配置和采样/更新/评估壁钟时间。
+
+Q异常仅记录，不自动停止、不裁剪Q或TD目标、不重试。c_max仅限制知识项尺度，**不保证神经Q均值不会发散**。降低学习率与更新比并不等于已证实解决收敛问题。
+
+## Gazebo与旧版本
 
 ```bash
-python main.py --mode eval --backend gazebo --device cuda \
-  --checkpoint runs/frontier_ddqn_<时间>/last.pt \
+python main.py --mode eval --backend gazebo --eval-executor ppo --device cuda \
+  --checkpoint runs/frontier_fast_<时间>/last.pt \
   --start -3 1 --yaw 180 --goal -5 -2 --eval-episodes 1
 ```
 
-起终点、机器人、传感器及实际雷达观测必须在 `[-6,6)²` 内，超出立即明确报错，不静默裁剪。因此此前终点x=−6.5的House任务不兼容本固定地图。Gazebo动作时长/暂停流程和低层归一化保持原样。
+Gazebo依然使用同一观测地图和融合策略，只允许冻结PPO执行。固定地图不覆盖x=−6.5的House任务；不静默裁剪。Gazebo无真值距离场，SPL留空。原低层`eval.py`、ROS文件未改。
 
-## 基本验证和限制
+本轮修改前源码、配置、测试及launch备份在`backups/20261112T051913651432Z/`，runs用链接复用，没有复制或覆盖旧模型。旧纯Student version3模型可通过该备份入口评估：
+
+```bash
+python backups/20261112T051913651432Z/main.py --mode eval --device cuda \
+  --checkpoint /绝对路径/旧模型.pt --eval-executor ideal
+```
+
+既有legacy_frontier_v1、legacy_high是更早的源码备份，本轮未修改，不参与新入口。当前实际检查见[tests/validation_report.md](tests/validation_report.md)。
 
 ```bash
 python tests/test_frontier_ddqn.py
 python tests/check_mapping.py
 ```
 
-具体已运行检查、CPU smoke结果及窄通道量化测量见 `tests/validation_report.md`；原始量化结果见 `tests/mapping_results.json`。这些检查只证明实现能运行及部分数值性质，不是导航性能实验。未自动启动完整训练，成功率需你运行后评估。
+仅做基本测试与小预算流程；没有自动启动20万决策实验。窄通道的0.2 m量化、Ideal/PPO执行差距和长期收敛均需实际检验，不能用知识覆盖或短流程通过宣称成功率提升。

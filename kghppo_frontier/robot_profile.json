@@ -1,0 +1,11 @@
+{
+  "v_max": 0.2,
+  "w_max": 1.5,
+  "action_duration": 0.2,
+  "scan_angle_min": 0.0,
+  "scan_angle_increment": 0.017501922324299812,
+  "scan_beams": 360,
+  "scan_max": 3.5,
+  "sensor_offset": -0.032,
+  "collision_radius": 0.105
+}

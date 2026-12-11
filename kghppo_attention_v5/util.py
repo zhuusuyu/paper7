@@ -1,5 +1,7 @@
 """Spatial attention, fuzzy knowledge, hypernetwork fusion, storage and A*."""
 
+from dataclasses import dataclass
+
 import heapq
 import math
 import os
@@ -695,52 +697,185 @@ class SimpleDuelingQNetwork(nn.Module):
         return self.value(feature) + advantage - advantage.mean(-1, keepdim=True)
 
 
+@dataclass
+class RouteKnowledge:
+    scores: np.ndarray
+    route_valid: np.ndarray
+    valid: bool
+    recommended_action: int
+    teacher_action_valid: bool
+    reason: str
+    coverage: float
+    score_spread: float
+    best_progress: float
+    view: dict
+
+    @classmethod
+    def unavailable(cls,detail='not_used'):
+        return cls(np.zeros(225,np.float32),np.zeros(225,bool),False,-1,False,'unavailable',0.,0.,0.,
+                   dict(frontiers=np.empty((0,2)),path=np.empty((0,2)),reference=np.empty((0,2)),detail=detail))
+
+    def arrays(self):
+        return dict(scores=self.scores,route_valid=self.route_valid,valid=np.asarray(self.valid),
+                    stats=np.array([self.coverage,self.score_spread,self.best_progress],np.float32))
+
+
+def knowledge_tensors(knowledge,device):
+    return {key:torch.as_tensor(value,device=device).reshape((-1,225) if key in ('scores','route_valid')
+                                                           else (-1,3) if key=='stats' else (-1,))
+            for key,value in knowledge.arrays().items()}
+
+
+class AdaptiveKnowledgeFusion(nn.Module):
+    """One gate, preserving the safe-action value baseline; no planner here."""
+    def __init__(self,config):
+        super().__init__()
+        self.mode=config['fusion_mode']
+        self.alpha_max,self.fixed_alpha=config['fusion_alpha_max'],config['fixed_alpha']
+        self.c_min,self.c_max=config['fusion_c_min'],config['fusion_c_max']
+        self.std_floor=config['knowledge_std_floor']
+        self.min_coverage,self.min_spread=config['knowledge_min_coverage'],config['knowledge_min_spread']
+        if self.mode=='adaptive':
+            self.gate=nn.Sequential(nn.Linear(13,32),nn.ReLU(),nn.Linear(32,1),nn.Sigmoid())
+            nn.init.zeros_(self.gate[2].weight);nn.init.zeros_(self.gate[2].bias)
+
+    def forward(self,robot,q,mask,knowledge):
+        if self.mode=='none':
+            return dict(q_neural=q,q_mix=q,alpha=q.new_zeros((len(q),1)))
+        count=mask.sum(-1,keepdim=True).clamp_min(1)
+        mean=torch.where(mask,q,0.).sum(-1,keepdim=True)/count
+        # Scale/context statistics do not receive policy gradients.
+        with torch.no_grad():
+            variance=torch.where(mask,(q.detach()-mean.detach()).square(),0.).sum(-1,keepdim=True)/count
+            std=variance.sqrt()
+            reliable=mask & knowledge['route_valid'].bool()
+            route_count=reliable.sum(-1,keepdim=True)
+            scores=knowledge['scores'].float()
+            kmean=torch.where(reliable,scores,0.).sum(-1,keepdim=True)/route_count.clamp_min(1)
+            kstd=(torch.where(reliable,(scores-kmean).square(),0.).sum(-1,keepdim=True)/route_count.clamp_min(1)).sqrt()
+            normalized=torch.where(reliable,(scores-kmean)/kstd.clamp_min(self.std_floor),0.)
+            coverage=route_count/count
+            valid=knowledge['valid'].bool()[:,None] & (route_count>=2) & (coverage>=self.min_coverage) & (kstd>=self.min_spread)
+            scale=std.clamp(self.c_min,self.c_max)
+        if self.mode=='fixed':
+            alpha=valid.to(q.dtype)*self.fixed_alpha
+        elif valid.any():
+            spread=knowledge['stats'][:,1:2].float().clamp_min(0.)
+            context=torch.cat((robot,knowledge['stats'][:,:1].float(),spread/(1.+spread),std/(1.+std)),-1)
+            alpha=valid.to(q.dtype)*self.alpha_max*self.gate(context.detach())
+        else:
+            alpha=q.new_zeros((len(q),1))
+        mixed=mean+(1.-alpha)*(q-mean)+alpha*scale*normalized
+        mixed=torch.where((alpha==0.) | ~mask,q,mixed)
+        return dict(q_neural=q,q_mix=mixed,alpha=alpha)
+
+
+class FusedHighQNetwork(nn.Module):
+    def __init__(self,config):
+        super().__init__()
+        self.neural=SimpleDuelingQNetwork()
+        self.fusion=AdaptiveKnowledgeFusion(config)
+
+    def forward(self,maps,robot,mask,knowledge):
+        return self.fusion(robot,self.neural(maps,robot),mask,knowledge)
+
+
 class HighReplayBuffer:
-    def __init__(self, capacity):
-        self.capacity, self.size, self.position = capacity, 0, 0
-        self.maps = np.empty((capacity, 60, 60), np.uint8)
+    """Compact storage; positive demo_ratio reserves disjoint source rings."""
+    def __init__(self, capacity, demo_ratio=.25):
+        self.capacity, self.demo_ratio = capacity, demo_ratio
+        self.demo_capacity = max(1, min(capacity-1, round(capacity*demo_ratio))) if demo_ratio else 0
+        self.counts = np.zeros(2, dtype=int)  # demo/student for partitioned storage
+        self.positions = np.zeros(2, dtype=int)
+        self.size = self.position = 0
+        self.maps = np.empty((capacity,60,60),np.uint8)
         self.next_maps = np.empty_like(self.maps)
-        self.robots = np.empty((capacity, 10), np.float32)
+        self.robots = np.empty((capacity,10),np.float32)
         self.next_robots = np.empty_like(self.robots)
-        self.data = dict(actions=np.empty(capacity, np.int16), rewards=np.empty(capacity, np.float32),
-                         masks=np.empty((capacity, 225), bool), next_masks=np.empty((capacity, 225), bool),
-                         terminated=np.empty(capacity, bool), truncated=np.empty(capacity, bool),
-                         steps=np.empty(capacity, np.int32), teacher_actions=np.empty(capacity, np.int16),
-                         teacher_valid=np.empty(capacity, bool))
+        self.data = dict(actions=np.empty(capacity,np.int16),rewards=np.empty(capacity,np.float32),
+                         masks=np.empty((capacity,225),bool),next_masks=np.empty((capacity,225),bool),
+                         terminated=np.empty(capacity,bool),truncated=np.empty(capacity,bool),
+                         duration=np.empty(capacity,np.float32),equivalent_low_steps=np.empty(capacity,np.float32),
+                         teacher_actions=np.empty(capacity,np.int16),teacher_valid=np.empty(capacity,bool),
+                         behavior_source=np.empty(capacity,np.uint8))  # 1 teacher, 0 Student
+        for prefix in ('knowledge_','next_knowledge_'):
+            self.data[prefix+'scores']=np.empty((capacity,225),np.float16)
+            self.data[prefix+'route_valid']=np.empty((capacity,225),bool)
+            self.data[prefix+'valid']=np.empty(capacity,bool)
+            self.data[prefix+'stats']=np.empty((capacity,3),np.float32)
 
-    def add(self, state, action, reward, next_state, mask, next_mask, terminated, truncated, steps,
-            teacher_action, teacher_valid):
-        self.maps[self.position] = state['map'] + 1
-        self.next_maps[self.position] = next_state['map'] + 1
-        self.robots[self.position] = state['robot']
-        self.next_robots[self.position] = next_state['robot']
-        values = (action, reward, mask, next_mask, terminated, truncated, steps, teacher_action, teacher_valid)
-        for key, value in zip(self.data, values):
-            self.data[key][self.position] = value
-        self.position = (self.position + 1) % self.capacity
-        self.size = min(self.size + 1, self.capacity)
+    @property
+    def demo_count(self):
+        return int(self.counts[0])
 
-    def sample(self, count, device, velocity_limits):
-        indices = np.random.choice(self.size, count, replace=False)
-        batch = {key: torch.as_tensor(value[indices], device=device) for key, value in self.data.items()}
-        batch['states'] = state_tensors(dict(map=self.maps[indices].astype(np.int8) - 1,
-                                            robot=self.robots[indices]), device, velocity_limits)
-        batch['next_states'] = state_tensors(dict(map=self.next_maps[indices].astype(np.int8) - 1,
-                                                 robot=self.next_robots[indices]), device, velocity_limits)
+    @property
+    def student_count(self):
+        return int(self.counts[1])
+
+    def add(self,state,action,reward,next_state,mask,next_mask,terminated,truncated,duration,
+            equivalent_low_steps,teacher_action,teacher_valid,behavior_source,knowledge,next_knowledge):
+        teacher = behavior_source == 'teacher'
+        source = 0 if teacher else 1
+        if self.demo_capacity:
+            capacity = self.demo_capacity if teacher else self.capacity-self.demo_capacity
+            offset = 0 if teacher else self.demo_capacity
+            index = offset+self.positions[source]
+            self.positions[source] = (self.positions[source]+1)%capacity
+            self.counts[source] = min(self.counts[source]+1,capacity)
+            self.size = int(self.counts.sum())
+        else:
+            index = self.position
+            if self.size == self.capacity:
+                self.counts[0 if self.data['behavior_source'][index] else 1] -= 1
+            self.counts[source] += 1
+            self.position = (self.position+1)%self.capacity
+            self.size = min(self.size+1,self.capacity)
+        self.maps[index] = state['map']+1
+        self.next_maps[index] = next_state['map']+1
+        self.robots[index],self.next_robots[index] = state['robot'],next_state['robot']
+        values = (action,reward,mask,next_mask,terminated,truncated,duration,equivalent_low_steps,
+                  teacher_action,teacher_valid,teacher)
+        for key,value in zip(self.data,values):
+            self.data[key][index] = value
+        for prefix,item in (('knowledge_',knowledge),('next_knowledge_',next_knowledge)):
+            for key,value in item.arrays().items():self.data[prefix+key][index]=value
+
+    def indices(self,count):
+        if not self.demo_capacity:
+            return np.random.choice(self.size,count,replace=False)
+        demos = min(round(count*self.demo_ratio),self.demo_count)
+        students = min(count-demos,self.student_count)
+        demos += count-demos-students
+        selected = np.r_[np.random.choice(self.demo_count,demos,replace=False),
+                         self.demo_capacity+np.random.choice(self.student_count,students,replace=False)]
+        np.random.shuffle(selected)
+        return selected
+
+    def sample(self,count,device,velocity_limits):
+        indices = self.indices(count)
+        batch = {key:torch.as_tensor(value[indices],device=device) for key,value in self.data.items()}
+        batch['states'] = state_tensors(dict(map=self.maps[indices].astype(np.int8)-1,robot=self.robots[indices]),device,velocity_limits)
+        batch['next_states'] = state_tensors(dict(map=self.next_maps[indices].astype(np.int8)-1,robot=self.next_robots[indices]),device,velocity_limits)
+        for prefix in ('knowledge','next_knowledge'):
+            batch[prefix]={key:batch.pop(prefix+'_'+key) for key in ('scores','route_valid','valid','stats')}
+            batch[prefix]['scores']=batch[prefix]['scores'].float()
         return batch
 
     def state_dict(self):
-        return dict(size=self.size, position=self.position,
-                    maps=self.maps[:self.size].copy(), next_maps=self.next_maps[:self.size].copy(),
-                    robots=self.robots[:self.size].copy(), next_robots=self.next_robots[:self.size].copy(),
-                    data={key: value[:self.size].copy() for key, value in self.data.items()})
+        indices = np.r_[np.arange(self.demo_count),self.demo_capacity+np.arange(self.student_count)] if self.demo_capacity else np.arange(self.size)
+        return dict(size=self.size,position=self.position,counts=self.counts.copy(),positions=self.positions.copy(),
+                    indices=indices,maps=self.maps[indices],next_maps=self.next_maps[indices],
+                    robots=self.robots[indices],next_robots=self.next_robots[indices],
+                    data={key:value[indices] for key,value in self.data.items()})
 
-    def load_state_dict(self, saved):
-        self.size, self.position = saved['size'], saved['position']
-        for key in ('maps', 'next_maps', 'robots', 'next_robots'):
-            getattr(self, key)[:self.size] = saved[key]
-        for key, value in saved['data'].items():
-            self.data[key][:self.size] = value
+    def load_state_dict(self,saved):
+        self.size,self.position = saved['size'],saved['position']
+        self.counts,self.positions = saved['counts'].copy(),saved['positions'].copy()
+        indices = saved['indices']
+        for key in ('maps','next_maps','robots','next_robots'):
+            getattr(self,key)[indices] = saved[key]
+        for key,value in saved['data'].items():
+            self.data[key][indices] = value
 
 
 def teacher_cross_entropy(q, masks, labels, valid, temperature, normalize):
@@ -756,9 +891,10 @@ def teacher_cross_entropy(q, masks, labels, valid, temperature, normalize):
 
 
 class FrontierTeacher:
-    """Deterministic supervision from the public map only; no retained anchor/history."""
-    def __init__(self, weights=(1., 1., 1.), deviation_weight=1., min_progress=.05):
+    """Route scores and optional demonstrations from the public map; no retained anchor."""
+    def __init__(self, weights=(1., 1., 1.), deviation_weight=1., min_progress=.05, min_coverage=.1, min_spread=.001):
         self.weights = np.asarray(weights)
+        self.min_coverage,self.min_spread=min_coverage,min_spread
         self.deviation_weight, self.min_progress = deviation_weight, min_progress
         r = OnlineOccupancyMap.resolution
         self.information_offsets = np.array([(dy, dx) for dy in range(-5, 6) for dx in range(-5, 6)
@@ -829,51 +965,76 @@ class FrontierTeacher:
         closest = path[:-1] + projection.clip(0,1)[:,:,None] * segments
         return np.linalg.norm(points[:,None]-closest,axis=-1).min(-1)
 
-    def recommend(self, state, world, mask):
-        occupancy, robot = state['map'], state['robot']
-        position, goal = robot[:2], robot[4:6]
-        view = dict(frontiers=np.empty((0,2)), path=np.empty((0,2)), reference=np.empty((0,2)), detail='')
-        if robot[9] > .5:
-            exact = int(round(float(robot[8])*224))
-            if mask[exact]:
-                return exact, True, 'direct_goal', dict(view,reference=goal[None].copy())
-        free = self.planning_free(occupancy)
-        root = tuple(OnlineOccupancyMap.cells(position))
-        if not free[root]:
-            return -1,False,'abstain',dict(view,detail='robot_not_free')
-        start_distance,_ = self.search(free,root)
-        goal_cell = tuple(OnlineOccupancyMap.cells(goal))
-        if free[goal_cell] and np.isfinite(start_distance[goal_cell]):
-            target, reference, reason = goal_cell, goal, 'known_goal_route'
+    def evaluate(self,state,world,mask):
+        occupancy,robot=state['map'],state['robot']
+        position,goal=robot[:2],robot[4:6]
+        result=RouteKnowledge.unavailable()
+        view=result.view
+        scores,route_valid=result.scores,result.route_valid
+        progress=np.zeros(225,np.float32)
+        exact=int(round(float(robot[8])*224)) if robot[9]>.5 else -1
+        if exact>=0 and mask[exact]:
+            eligible=np.flatnonzero(mask & OnlineOccupancyMap.inside(world))
+            progress[eligible]=np.linalg.norm(position-goal)-np.linalg.norm(world[eligible]-goal,axis=-1)
+            scores[eligible]=np.clip(progress[eligible]/np.maximum(np.linalg.norm(world[eligible]-position,axis=-1),1e-6),-1.,1.)
+            route_valid[eligible]=True
+            result.reason='direct_goal'
+            view.update(reference=goal[None].copy(),path=np.vstack((position,goal)))
         else:
-            cells = self.frontiers(occupancy,free,np.isfinite(start_distance))
-            if not len(cells):
-                return -1,False,'abstain',dict(view,detail='no_reachable_frontier')
-            points = OnlineOccupancyMap.centers(cells)
-            costs = (self.weights[0]*start_distance[tuple(cells.T)]
-                     + self.weights[1]*np.linalg.norm(points-goal,axis=-1)
-                     - self.weights[2]*self.information_gain(occupancy,cells))
-            target = tuple(cells[int(costs.argmin())])
-            reference,reason = OnlineOccupancyMap.centers(target),'frontier_exploration'
-            view['frontiers'] = points
-        target_distance,parent = self.search(free,target)
-        cell,route = root,[root]
-        while cell != target:
-            cell = tuple(parent[cell])
-            route.append(cell)
-        path = np.vstack((position,OnlineOccupancyMap.centers(route),reference))
-        view.update(path=path,reference=reference[None].copy())
-        eligible = np.flatnonzero(mask & OnlineOccupancyMap.inside(world))
-        cells = OnlineOccupancyMap.cells(world[eligible])
-        usable = free[tuple(cells.T)] & np.isfinite(start_distance[tuple(cells.T)]) & np.isfinite(target_distance[tuple(cells.T)])
-        eligible,cells = eligible[usable],cells[usable]
-        if not len(eligible):
-            return -1,False,'abstain',dict(view,detail='no_connected_safe_candidate')
-        progress = target_distance[root] - target_distance[tuple(cells.T)]
-        scores = progress - self.deviation_weight*self.path_deviation(world[eligible],path)
-        good = (progress > self.min_progress) & (scores > 0.)
-        if not good.any():
-            return -1,False,'abstain',dict(view,detail='no_positive_progress')
-        indices = np.flatnonzero(good)
-        best = indices[int(scores[good].argmax())]
-        return int(eligible[best]),True,reason,view
+            free=self.planning_free(occupancy)
+            root=tuple(OnlineOccupancyMap.cells(position))
+            if not free[root]:
+                view['detail']='robot_not_free';return result
+            start_distance,_=self.search(free,root)
+            goal_cell=tuple(OnlineOccupancyMap.cells(goal))
+            if free[goal_cell] and np.isfinite(start_distance[goal_cell]):
+                target,reference=goal_cell,goal
+                result.reason='known_goal_route'
+            else:
+                cells=self.frontiers(occupancy,free,np.isfinite(start_distance))
+                if not len(cells):
+                    view['detail']='no_reachable_frontier';return result
+                points=OnlineOccupancyMap.centers(cells)
+                costs=(self.weights[0]*start_distance[tuple(cells.T)]
+                       +self.weights[1]*np.linalg.norm(points-goal,axis=-1)
+                       -self.weights[2]*self.information_gain(occupancy,cells))
+                target=tuple(cells[int(costs.argmin())])
+                reference=OnlineOccupancyMap.centers(target)
+                result.reason='frontier_exploration'
+                view['frontiers']=points
+            target_distance,parent=self.search(free,target)
+            cell,route=root,[root]
+            while cell!=target:
+                cell=tuple(parent[cell]);route.append(cell)
+            path=np.vstack((position,OnlineOccupancyMap.centers(route),reference))
+            view.update(path=path,reference=reference[None].copy())
+            eligible=np.flatnonzero(mask & OnlineOccupancyMap.inside(world))
+            cells=OnlineOccupancyMap.cells(world[eligible])
+            usable=free[tuple(cells.T)] & np.isfinite(start_distance[tuple(cells.T)]) & np.isfinite(target_distance[tuple(cells.T)])
+            eligible,cells=eligible[usable],cells[usable]
+            progress[eligible]=target_distance[root]-target_distance[tuple(cells.T)]
+            scores[eligible]=progress[eligible]-self.deviation_weight*self.path_deviation(world[eligible],path)
+            route_valid[eligible]=True
+        # Canonical precision is identical in live inference and Replay.
+        result.scores=scores.astype(np.float16).astype(np.float32)
+        good=route_valid & (progress>self.min_progress) & (result.scores>0.)
+        if exact>=0 and mask[exact]:
+            result.recommended_action=exact;result.teacher_action_valid=True
+        elif good.any():
+            eligible=np.flatnonzero(good)
+            result.recommended_action=int(eligible[result.scores[eligible].argmax()])
+            result.teacher_action_valid=True
+        count=int(route_valid.sum())
+        result.coverage=count/max(int(mask.sum()),1)
+        result.score_spread=float(result.scores[route_valid].std()) if count else 0.
+        result.best_progress=float(progress[route_valid].max()) if count else 0.
+        result.valid=bool(count>=2 and result.coverage>=self.min_coverage and result.score_spread>=self.min_spread)
+        if not count:view['detail']='no_connected_safe_candidate'
+        elif not result.valid:view['detail']='insufficient_score_coverage_or_spread'
+        elif not result.teacher_action_valid:view['detail']='no_positive_progress'
+        return result
+
+    def recommend(self,state,world,mask):
+        knowledge=self.evaluate(state,world,mask)
+        reason=knowledge.reason if knowledge.teacher_action_valid else 'abstain'
+        return knowledge.recommended_action,knowledge.teacher_action_valid,reason,knowledge.view
