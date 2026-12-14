@@ -35,6 +35,14 @@ events.out.tfevents.*
 *.bag
 *.bag.active
 
+# Track the checkpoints loaded by dual_kghrl/eval_gazebo.py.
+!/dual_kghrl/runs/
+/dual_kghrl/runs/**
+!/dual_kghrl/runs/low_train_20261212T020409080704Z/
+!/dual_kghrl/runs/low_train_20261212T020409080704Z/low_295000.pt
+!/dual_kghrl/runs/high_train_20261212T141932279670Z/
+!/dual_kghrl/runs/high_train_20261212T141932279670Z/high_097500.pt
+
 # Local credentials and machine-specific settings
 .env
 .env.*
