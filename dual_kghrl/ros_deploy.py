@@ -218,7 +218,9 @@ class RealRobot(ROSRobot):
 
 
 class GazeboRobot(ROSRobot):
-    def configure(self, start, yaw, model):
+    goal_marker_name = None
+
+    def configure(self, start, yaw, model, show_goal=False):
         from gazebo_msgs.msg import ModelState
         from gazebo_msgs.srv import SetModelState
         from std_srvs.srv import Empty
@@ -228,7 +230,52 @@ class GazeboRobot(ROSRobot):
             endpoint = '/gazebo/' + name
             self.ros.wait_for_service(endpoint, timeout=10.)
             setattr(self, name, self.ros.ServiceProxy(endpoint, service))
+        if show_goal:
+            self._spawn_goal_marker()
         self.pause_physics()
+
+    def _spawn_goal_marker(self):
+        from gazebo_msgs.srv import DeleteModel, SpawnModel
+        from geometry_msgs.msg import Pose
+
+        ros = self.ros
+        ros.wait_for_service('/gazebo/spawn_sdf_model', timeout=10.)
+        ros.wait_for_service('/gazebo/delete_model', timeout=10.)
+        spawn = ros.ServiceProxy('/gazebo/spawn_sdf_model', SpawnModel)
+        self.delete_goal_marker = ros.ServiceProxy('/gazebo/delete_model', DeleteModel)
+        name = ros.get_name().rsplit('/', 1)[-1] + '_goal'
+        pose = Pose()
+        pose.position.x, pose.position.y = map(float, self.goal_xy)
+        pose.position.z = .015
+        pose.orientation.w = 1.
+        sdf = f"""<sdf version='1.6'><model name='{name}'>
+          <static>true</static><link name='link'><visual name='goal'>
+          <geometry><cylinder><radius>{self.goal_radius}</radius><length>0.02</length></cylinder></geometry>
+          <material><ambient>1 0.85 0 1</ambient><diffuse>1 0.85 0 1</diffuse>
+          <emissive>0.35 0.28 0 1</emissive></material>
+          </visual></link></model></sdf>"""
+        response = spawn(name, sdf, '', pose, 'world')
+        if not response.success:
+            raise RuntimeError('Gazebo goal marker spawn failed: ' + response.status_message)
+        self.goal_marker_name = name
+        ros.on_shutdown(self._remove_goal_marker)
+
+    def _remove_goal_marker(self):
+        if self.goal_marker_name is None:
+            return
+        name, self.goal_marker_name = self.goal_marker_name, None
+        try:
+            response = self.delete_goal_marker(name)
+            if not response.success:
+                self.ros.logwarn('Gazebo goal marker deletion failed: %s', response.status_message)
+        except (self.ros.ServiceException, self.ros.ROSInterruptException) as error:
+            self.ros.logwarn('Gazebo goal marker deletion failed: %s', error)
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            self._remove_goal_marker()
 
     def _window(self, action, duration):
         with self.condition:
@@ -292,10 +339,11 @@ def main():
     parser.add_argument('--episodes', type=int, default=1)
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
     parser.add_argument('--traj-csv', type=Path, default=Path('trajectory.csv'))
+    parser.add_argument('--show-goal', action='store_true', help='Show a yellow goal marker in Gazebo.')
     args = parser.parse_args()
     if (args.policy == 'high' and args.high_checkpoint is None
             or args.backend == 'gazebo' and args.start is None
-            or args.backend == 'real' and (args.start is not None or args.episodes != 1)
+            or args.backend == 'real' and (args.start is not None or args.episodes != 1 or args.show_goal)
             or args.episodes < 1 or args.timeout_steps < 1
             or not np.isfinite([*args.goal, *(args.start or []), args.yaw]).all()):
         parser.error('Invalid route, episode limit or model selection')
@@ -338,7 +386,7 @@ def main():
 
         try:
             if args.backend == 'gazebo':
-                robot.configure(args.start, math.radians(args.yaw), args.robot_model_name)
+                robot.configure(args.start, math.radians(args.yaw), args.robot_model_name, args.show_goal)
             for episode in range(1, args.episodes+1):
                 robot.episode = episode
                 robot.reset()
