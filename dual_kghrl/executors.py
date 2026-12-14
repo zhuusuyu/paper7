@@ -116,6 +116,8 @@ class SubgoalProgress:
 
 
 class FrozenLowTD3Executor:
+    """Runs the frozen low actor on CPU even when the high policy uses CUDA."""
+
     def __init__(self, path, profile, device):
         self.profile = profile
         self.policy = StudentPolicy('low', device, read_checkpoint(path, 'low', profile))

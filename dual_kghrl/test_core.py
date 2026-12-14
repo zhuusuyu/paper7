@@ -22,7 +22,7 @@ from schedule import TeacherDecayScheduler
 from sim2d_env import (DistanceField, HIGH_SCENARIOS, LOW_SCENARIOS, UNSEEN_SCENARIOS, Obstacles,
                        Sim2DEnv, export_world, make_layout, obstacle_distance, raycast)
 from td3_core import (BaseTD3Agent, HighActor, HighReplayBuffer, HighTwinCritic, LowActor,
-                      LowTwinCritic, high_observation, high_tensors, load_profile, radial_squash)
+                      LowTwinCritic, StudentPolicy, high_observation, high_tensors, load_profile, radial_squash)
 from teachers import FrontierTeacher, FuzzyTeacher
 from train_high import HighTask
 from train_low import LowTask, evaluate, evaluation_tasks, run, training_parser
@@ -48,6 +48,22 @@ class GeometryTests(unittest.TestCase):
         np.testing.assert_allclose(raycast(np.zeros(2), rays, circle), [1.5, 3.5, 1.75, 3.5])
         mixed = Obstacles(aabb=aabb.aabb, obb=[[0., 1., .4, .4, angle]], circle=circle.circle)
         np.testing.assert_allclose(raycast(np.zeros(2), rays, mixed), [1., 3.5, 1.-.4*math.sqrt(2), 3.5])
+
+    def test_aabb_fast_paths_match_general_geometry(self):
+        boxes = Obstacles(aabb=[[.7, -1.2, 1.9, 1.4], [-2.8, .2, -1.1, .9]])
+        rotated = Obstacles(obb=np.column_stack((boxes.box_centers, boxes.box_half, [0., 0.])))
+        rng = np.random.default_rng(34)
+        points = rng.uniform(-3., 3., (32, 2))
+        rays = rng.normal(size=(360, 2))
+        rays[:2] = [(1., 0.), (0., -1.)]
+        rays = (rays / np.linalg.norm(rays, axis=-1, keepdims=True)).astype(np.float32)
+        np.testing.assert_allclose([obstacle_distance(point, boxes) for point in points],
+                                   obstacle_distance(points, boxes), rtol=0, atol=1e-12)
+        for origin in points:
+            np.testing.assert_allclose(raycast(origin, rays, boxes), raycast(origin, rays, rotated),
+                                       rtol=0, atol=1e-12)
+        self.assertTrue(np.isinf(obstacle_distance(points, Obstacles())).all())
+        np.testing.assert_array_equal(raycast(points[0], rays, Obstacles()), np.full(360, 3.5))
 
     def test_task_geometry_connectivity_and_export(self):
         for scenarios in (LOW_SCENARIOS, HIGH_SCENARIOS, UNSEEN_SCENARIOS):
@@ -251,6 +267,48 @@ class ROSObservationTests(unittest.TestCase):
 
 
 class MapAndTeachersTests(unittest.TestCase):
+    def test_occupancy_masks_match_unique_and_hit_priority(self):
+        mapping = RollingOccupancyMap(PROFILE)
+        reference = RollingOccupancyMap(PROFILE)
+        rng = np.random.default_rng(82)
+        position = np.array([.05, .06])
+        scan = np.full(360, 3.5, dtype=np.float32)
+        scan[0] = .32
+        frames = [(scan, position, 0.)] * 4
+        frames += [(rng.uniform(.13, 4., 360).clip(max=3.5).astype(np.float32),
+                    p, rng.uniform(-math.pi, math.pi))
+                   for p in rng.uniform(-1., 1., (12, 2))]
+        frames.append((np.full(360, 3.5, dtype=np.float32), np.array([42., -40.]), 1.))
+        for index, (ranges, odom, yaw) in enumerate(frames):
+            reference._follow(odom)
+            sensor = odom + reference.sensor_offset * np.array([np.cos(yaw), np.sin(yaw)])
+            angles = reference.beams + yaw
+            rays = np.column_stack((np.cos(angles), np.sin(angles)))
+            hits = ranges < reference.max_range - reference.hit_margin
+            samples = sensor + rays[:, None] * reference.distances[None, :, None]
+            valid = reference.distances[None] <= (ranges - reference.resolution / 2 * hits)[:, None]
+            endpoints = sensor + rays[hits] * ranges[hits, None]
+            free = reference.world_to_cells(samples[valid])
+            occupied = reference.world_to_cells(endpoints)
+            free = free[((free >= 0) & (free < reference.shape)).all(axis=1)]
+            occupied = occupied[((occupied >= 0) & (occupied < reference.shape)).all(axis=1)]
+            free_ids = np.unique(free[:, 0] * reference.shape[1] + free[:, 1])
+            hit_ids = np.unique(occupied[:, 0] * reference.shape[1] + occupied[:, 1])
+            previous_hits = reference.log_odds.flat[hit_ids].copy()
+            reference.log_odds.flat[free_ids] += reference.free_evidence
+            reference.log_odds.flat[hit_ids] = previous_hits + reference.hit_evidence
+            reference.seen.flat[free_ids] = True
+            reference.seen.flat[hit_ids] = True
+            np.clip(reference.log_odds, -reference.evidence_limit, reference.evidence_limit, out=reference.log_odds)
+
+            mapping.observe(ranges, odom, yaw)
+            np.testing.assert_array_equal(mapping.log_odds, reference.log_odds)
+            np.testing.assert_array_equal(mapping.seen, reference.seen)
+            np.testing.assert_array_equal(mapping.snapshot(), reference.snapshot())
+            if index == 0:
+                self.assertEqual(len(np.intersect1d(free_ids, hit_ids)), 1)
+                self.assertEqual(mapping.log_odds.flat[hit_ids[0]], reference.hit_evidence)
+
     def test_map_rolling_alignment_new_edges_and_large_jump(self):
         mapping = RollingOccupancyMap(PROFILE)
         wall = np.array([2.31, -.55])
@@ -510,6 +568,18 @@ class SchedulerAndLearningTests(unittest.TestCase):
         self.assertEqual(metrics['teacher_batch_ratio'], 0.)
         self.assertTrue(all(torch.equal(a, b) for a, b in zip(actor_before, agent.actor.parameters())))
         self.assertTrue(any(not torch.equal(a, b) for a, b in zip(target_before, agent.critic_target.parameters())))
+
+    def test_numpy_low_policy_matches_torch(self):
+        actor = LowActor().eval()
+        states = np.random.default_rng(31).uniform(-1., 1., (256, 64)).astype(np.float32)
+        states[0].fill(0.)
+        with torch.inference_mode():
+            expected = actor(torch.from_numpy(states)).numpy()
+        policy = StudentPolicy('low', 'cuda', {'actor': actor.state_dict()})
+        with patch('td3_core.torch.as_tensor', side_effect=AssertionError('low inference must stay in NumPy')):
+            actual = np.stack([policy.action(state) for state in states])
+        self.assertEqual(actual.dtype, np.float32)
+        self.assertLess(np.max(np.abs(actual - expected)), 1e-6)
 
     def test_low_network_shapes_and_radial_gradient(self):
         action = LowActor()(torch.zeros(1, 64))

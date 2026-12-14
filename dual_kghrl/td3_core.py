@@ -210,17 +210,27 @@ class HighReplayBuffer(ReplayBuffer):
 class StudentPolicy:
     """Inference holder. Loads an actor without allocating critic or replay."""
     def __init__(self, level, device, saved):
-        self.device = device
         self.level = level
-        self.actor = (LowActor() if level == 'low' else HighActor()).to(device)
-        self.actor.load_state_dict(saved['actor'])
-        self.actor.requires_grad_(False).eval()
+        if level == 'low':
+            self.layers = tuple(
+                tuple(saved['actor'][f'policy.{index}.{name}'].detach().to('cpu', torch.float32).numpy().copy()
+                      for name in ('weight', 'bias'))
+                for index in (0, 2, 4))
+        else:
+            self.device = device
+            self.actor = HighActor().to(device)
+            self.actor.load_state_dict(saved['actor'])
+            self.actor.requires_grad_(False).eval()
 
-    @torch.inference_mode()
     def action(self, state):
-        inputs = ((torch.as_tensor(state, device=self.device)[None],) if self.level == 'low'
-                  else high_tensors(state, self.device))
-        return self.actor(*inputs)[0].cpu().numpy()
+        if self.level == 'low':
+            (w1, b1), (w2, b2), (w3, b3) = self.layers
+            x = np.asarray(state, dtype=np.float32)
+            x = np.maximum(x @ w1.T + b1, 0.)
+            x = np.maximum(x @ w2.T + b2, 0.)
+            return np.tanh(x @ w3.T + b3)
+        with torch.inference_mode():
+            return self.actor(*high_tensors(state, self.device))[0].cpu().numpy()
 
 
 class BaseTD3Agent:

@@ -279,8 +279,9 @@ def _run(level, args, profile, scenarios, build_task, viewer):
             if step >= args.start_steps and agent.replay.size >= args.batch_size:
                 for _ in range(args.updates_per_decision):
                     values = agent.update(rho)
-                    for key, value in values.items():
-                        writer.add_scalar('td3/'+key, value, agent.updates)
+                    if agent.updates % 50 == 0 or step == args.budget:
+                        for key, value in values.items():
+                            writer.add_scalar('td3/'+key, value, agent.updates)
             if step % args.interval == 0 or step == args.budget:
                 name = '{}_{:06d}.pt'.format(level, step)
                 # Preserve a usable checkpoint even if evaluation is interrupted.

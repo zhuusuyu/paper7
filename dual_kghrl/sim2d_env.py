@@ -31,31 +31,52 @@ class Obstacles:
 
 def obstacle_distance(points, obstacles):
     points = np.asarray(points)
-    local = np.einsum('...bi,bji->...bj', points[..., None, :] - obstacles.box_centers, obstacles.box_axes)
-    boxes = np.linalg.norm(np.maximum(abs(local) - obstacles.box_half, 0), axis=-1)
-    circles = np.maximum(np.linalg.norm(points[..., None, :] - obstacles.circle[:, :2], axis=-1) - obstacles.circle[:, 2], 0)
-    return np.minimum(boxes.min(axis=-1, initial=np.inf), circles.min(axis=-1, initial=np.inf))
+    if len(obstacles.box_centers):
+        if points.ndim == 1 and not len(obstacles.obb):
+            delta = np.maximum(np.maximum(obstacles.aabb[:, :2] - points, points - obstacles.aabb[:, 2:]), 0)
+        else:
+            local = np.einsum('...bi,bji->...bj', points[..., None, :] - obstacles.box_centers, obstacles.box_axes)
+            delta = np.maximum(abs(local) - obstacles.box_half, 0)
+        distance = np.linalg.norm(delta, axis=-1).min(axis=-1)
+    else:
+        distance = np.full(points.shape[:-1], np.inf)
+    if len(obstacles.circle):
+        circles = np.maximum(np.linalg.norm(points[..., None, :] - obstacles.circle[:, :2], axis=-1) - obstacles.circle[:, 2], 0)
+        distance = np.minimum(distance, circles.min(axis=-1))
+    return distance
 
 
 def raycast(origin, directions, obstacles, max_range=3.5):
-    local_origin = np.einsum('bi,bji->bj', origin - obstacles.box_centers, obstacles.box_axes)
-    ray = np.einsum('di,bji->dbj', directions, obstacles.box_axes)
-    nonzero = abs(ray) > 1e-12
-    inv = np.divide(1., ray, out=np.zeros_like(ray), where=nonzero)
-    lo = (-obstacles.box_half - local_origin) * inv
-    hi = (obstacles.box_half - local_origin) * inv
-    inside = abs(local_origin) <= obstacles.box_half
-    entry = np.where(nonzero, np.minimum(lo, hi), np.where(inside, -np.inf, np.inf)).max(axis=-1)
-    exit_ = np.where(nonzero, np.maximum(lo, hi), np.where(inside, np.inf, -np.inf)).min(axis=-1)
-    box_hits = np.where(exit_ >= np.maximum(entry, 0), np.maximum(entry, 0), np.inf)
-    offset = origin - obstacles.circle[:, :2]
-    projection = directions @ offset.T
-    c = np.square(offset).sum(axis=-1) - obstacles.circle[:, 2] ** 2
-    discriminant = projection**2 - c
-    root = -projection - np.sqrt(np.maximum(discriminant, 0))
-    circle_hits = np.where(c <= 0, 0., np.where((discriminant >= 0) & (root >= 0), root, np.inf))
-    distance = np.minimum(box_hits.min(axis=1, initial=np.inf), circle_hits.min(axis=1, initial=np.inf))
-    return np.minimum(distance, max_range)
+    distance = np.full(len(directions), max_range, dtype=float)
+    if len(obstacles.box_centers):
+        if len(obstacles.obb):
+            local_origin = np.einsum('bi,bji->bj', origin - obstacles.box_centers, obstacles.box_axes)
+            ray = np.einsum('di,bji->dbj', directions, obstacles.box_axes)
+            lower = -obstacles.box_half - local_origin
+            upper = obstacles.box_half - local_origin
+            inside = abs(local_origin) <= obstacles.box_half
+        else:
+            ray = np.asarray(directions, dtype=obstacles.aabb.dtype)[:, None, :]
+            lower = obstacles.aabb[:, :2] - origin
+            upper = obstacles.aabb[:, 2:] - origin
+            inside = (lower <= 0) & (upper >= 0)
+        nonzero = abs(ray) > 1e-12
+        inv = np.divide(1., ray, out=np.zeros_like(ray), where=nonzero)
+        lo, hi = lower * inv, upper * inv
+        entry = np.where(nonzero, np.minimum(lo, hi), np.where(inside, -np.inf, np.inf)).max(axis=-1)
+        exit_ = np.where(nonzero, np.maximum(lo, hi), np.where(inside, np.inf, -np.inf)).min(axis=-1)
+        entry = np.maximum(entry, 0)
+        box_hits = np.where(exit_ >= entry, entry, np.inf)
+        distance = np.minimum(distance, box_hits.min(axis=1))
+    if len(obstacles.circle):
+        offset = origin - obstacles.circle[:, :2]
+        projection = directions @ offset.T
+        c = np.square(offset).sum(axis=-1) - obstacles.circle[:, 2] ** 2
+        discriminant = projection**2 - c
+        root = -projection - np.sqrt(np.maximum(discriminant, 0))
+        circle_hits = np.where(c <= 0, 0., np.where((discriminant >= 0) & (root >= 0), root, np.inf))
+        distance = np.minimum(distance, circle_hits.min(axis=1))
+    return distance
 
 
 def outer_walls(half):

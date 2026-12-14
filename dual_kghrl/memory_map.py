@@ -17,6 +17,8 @@ class RollingOccupancyMap:
         self.distances = np.arange(0, self.max_range + 1e-9, self.resolution / 2)
         self.log_odds = np.zeros(self.shape, np.float32)
         self.seen = np.zeros(self.shape, bool)
+        self._free_mask = np.zeros(self.shape, dtype=bool)
+        self._hit_mask = np.zeros(self.shape, dtype=bool)
         self.origin_cell = np.zeros(2, dtype=int)
 
     @property
@@ -63,13 +65,14 @@ class RollingOccupancyMap:
         occupied = self.world_to_cells(sensor + rays[hits] * ranges[hits, None])
         free = free[((free >= 0) & (free < self.shape)).all(axis=1)]
         occupied = occupied[((occupied >= 0) & (occupied < self.shape)).all(axis=1)]
-        free_ids = np.unique(free[:, 0] * self.shape[1] + free[:, 1])
-        hit_ids = np.unique(occupied[:, 0] * self.shape[1] + occupied[:, 1])
-        previous_hits = self.log_odds.flat[hit_ids].copy()
-        self.log_odds.flat[free_ids] += self.free_evidence
-        self.log_odds.flat[hit_ids] = previous_hits + self.hit_evidence
-        self.seen.flat[free_ids] = True
-        self.seen.flat[hit_ids] = True
+        self._free_mask.fill(False)
+        self._hit_mask.fill(False)
+        self._free_mask[free[:, 0], free[:, 1]] = True
+        self._hit_mask[occupied[:, 0], occupied[:, 1]] = True
+        self._free_mask[self._hit_mask] = False
+        self.log_odds[self._free_mask] += self.free_evidence
+        self.log_odds[self._hit_mask] += self.hit_evidence
+        self.seen |= self._free_mask | self._hit_mask
         np.clip(self.log_odds, -self.evidence_limit, self.evidence_limit, out=self.log_odds)
 
     def snapshot(self):
