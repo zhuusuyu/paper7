@@ -28,7 +28,7 @@ class EpisodeView:
 
 
 class Sim2DViewer:
-    def __init__(self, interactive=True, *, save_after_close=False):
+    def __init__(self, interactive=True, *, save_after_close=False, save_video=False):
         from matplotlib.backends.backend_agg import FigureCanvasAgg
         from matplotlib.collections import LineCollection, PatchCollection
         from matplotlib.colors import ListedColormap
@@ -37,6 +37,10 @@ class Sim2DViewer:
 
         self.interactive = interactive
         self.save_after_close = save_after_close
+        self._video_writer = None
+        if save_video:
+            from imageio_ffmpeg import get_ffmpeg_exe
+            self._ffmpeg_path = get_ffmpeg_exe()
         self.closed = False
         self._episodes = {}
         self._active = None
@@ -117,9 +121,15 @@ class Sim2DViewer:
         episode.teacher_view = teacher_view if episode.role == 'teacher' else None
         episode.reason = reason
         episode.outcome = env.outcome if outcome is None else outcome
-        if self.interactive and not self.closed:
+        live = self.interactive and not self.closed
+        if live or self._video_writer is not None:
             started = time.perf_counter()
             self._draw(env, episode)
+            if self._video_writer is not None:
+                if self.closed and type(self.figure.canvas) is not self._agg_canvas:
+                    self._agg_canvas(self.figure)
+                self._video_writer.grab_frame(facecolor='white')
+        if live:
             canvas = self.figure.canvas
             canvas.draw_idle()
             canvas.flush_events()
@@ -218,10 +228,31 @@ class Sim2DViewer:
         self._draw(env, self._episodes[env])
         self.figure.savefig(path, format='png', dpi=240)
 
+    def start_video(self, path, duration):
+        from matplotlib import rc_context
+        from matplotlib.animation import FFMpegWriter
+
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        writer = FFMpegWriter(fps=1. / duration, codec='libx264',
+                              extra_args=['-pix_fmt', 'yuv420p', '-crf', '19', '-movflags', '+faststart'])
+        with rc_context({'animation.ffmpeg_path': self._ffmpeg_path}):
+            writer.setup(self.figure, str(path), dpi=160)
+        self._video_writer = writer
+
+    def finish_video(self):
+        writer = self._video_writer
+        self._video_writer = None
+        writer.finish()
+
     def _on_close(self, event):
         self.closed = True
 
     def close(self):
-        if self.interactive and not self.closed:
-            self._plt.close(self.figure)
-        self.closed = True
+        try:
+            if self._video_writer is not None:
+                self.finish_video()
+        finally:
+            if self.interactive and not self.closed:
+                self._plt.close(self.figure)
+            self.closed = True

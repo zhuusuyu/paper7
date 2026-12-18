@@ -483,7 +483,7 @@ runpy.run_path('train_low.py', run_name='__main__')
                 run('low', args, PROFILE, LOW_SCENARIOS, LowTask)
             self.assertEqual([line.split()[2] for line in log.getvalue().splitlines()],
                              ['env_step=0', 'env_step=1', 'env_step=2'])
-            creator.assert_called_once_with(interactive=True, save_after_close=False)
+            creator.assert_called_once_with(interactive=True, save_after_close=False, save_video=False)
             resets = window.reset.call_args_list
             self.assertEqual([c.kwargs['phase'] for c in resets], ['EVAL', 'TRAIN', 'EVAL', 'TRAIN', 'EVAL'])
             self.assertEqual([c.kwargs['role'] for c in resets if c.kwargs['phase'] == 'EVAL'],

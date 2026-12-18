@@ -43,6 +43,14 @@ python train_high.py --mode eval --device cpu --checkpoint "$HIGH_MODEL" \
 
 `--save-plots N` 仅用于单独评估，保存前 N 个回合的最终画面，输出在该次评估目录的 `plots/`。无界面环境使用 Agg；实时窗口需要可用的 Matplotlib GUI 后端。两项默认关闭，常规训练无需加载 Matplotlib。画面以世界坐标展示真实轨迹，高层滚动地图按里程计坐标叠加，开启漂移时另绘制里程计轨迹。
 
+高低层单独评估均支持 `--save-video on`。默认关闭，开启时需要安装 `imageio-ffmpeg`（`python -m pip install imageio-ffmpeg`）。每回合保存一个 1360 × 1360 的 H.264 MP4 至本次运行的 `videos/`，每个 0.2 秒控制步录制一帧（5 FPS），包含初始与结束画面。使用 `--render off` 可直接无界面导出，使用 `--render on` 可同时查看实时窗口，关窗后仍会继续录制。
+
+```bash
+python train_low.py --mode eval --device cpu \
+  --checkpoint runs/low_train_20261212T020409080704Z/low_295000.pt \
+  --eval-episodes 3 --render off --save-video on
+```
+
 默认学生评估使用确定性动作。标准测试 100 局，未见复合场景 50 局，验证默认高层 25 局、底层 30 局。`--eval-episodes` 调整验证集局数。`--eval-domain-rand on` 开启评估噪声随机化，`--odom-drift on|off` 控制里程计漂移（高层默认开、底层默认关）。三个评估集使用独立固定种子，训练用另一种子范围。
 
 Sim2D 在重置时从真值几何计算起终点的最短通行栅格距离。评估只保留 `initial_distance`，成功回合的 SPL 为 `initial_distance / max(initial_distance, path_length)`，失败回合记 0。学生观测和教师均只读取在线观测，部署无需真值地图。底层和高层的最终到达半径分别为 0.15 m 和 0.20 m。

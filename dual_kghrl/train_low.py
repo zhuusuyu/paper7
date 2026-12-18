@@ -63,6 +63,8 @@ def training_parser(level):
     parser.add_argument('--render', choices=('on', 'off'), default='off', help='Live Sim2D window')
     parser.add_argument('--save-plots', type=int, default=0, metavar='N',
                         help='Save the first N final evaluation frames in plots/')
+    parser.add_argument('--save-video', choices=('on', 'off'), default='off',
+                        help='Save each evaluation episode as an MP4 in videos/')
     parser.add_argument('--max-high-decisions' if high else '--max-steps', dest='budget',
                         type=int, default=60000 if high else 150000)
     parser.add_argument('--eval-interval-high' if high else '--eval-interval', dest='interval',
@@ -110,6 +112,8 @@ def validate(parser, args):
         parser.error('Student evaluation requires --checkpoint')
     if args.save_plots < 0 or (args.mode != 'eval' and args.save_plots):
         parser.error('--save-plots must be nonnegative and is only available in --mode eval')
+    if args.mode != 'eval' and args.save_video == 'on':
+        parser.error('--save-video is only available in --mode eval')
 
 
 def evaluation_tasks(scenarios, suite, episodes):
@@ -121,15 +125,18 @@ def evaluation_tasks(scenarios, suite, episodes):
 
 
 def evaluate(task, tasks, action_fn, label, *, level='low', training_step=None, viewer=None,
-             save_plots=0, plot_dir=None):
+             save_plots=0, plot_dir=None, video_dir=None):
     rows = []
     for index, (scenario, seed) in enumerate(tasks):
         save_this = index < save_plots
-        active_viewer = viewer if viewer is not None and (save_this or viewer.interactive and not viewer.closed) else None
+        active_viewer = viewer if viewer is not None and (
+            save_this or video_dir is not None or viewer.interactive and not viewer.closed) else None
         if viewer is not None:
             task.viewer = active_viewer
         state = task.reset(scenario, seed)
         env = task.env
+        if video_dir is not None:
+            active_viewer.start_video(video_dir / '{:03d}_{}.mp4'.format(index+1, scenario), env.duration)
         if active_viewer is not None:
             active_viewer.reset(env, phase='EVAL', level=level, role=label, scenario=scenario, seed=seed,
                                 mapping=getattr(task, 'mapping', None))
@@ -149,6 +156,8 @@ def evaluate(task, tasks, action_fn, label, *, level='low', training_step=None, 
                 outcome = env.outcome
                 if level == 'low' and active_viewer is not None and active_viewer.recording:
                     active_viewer.update(env)
+        if video_dir is not None:
+            active_viewer.finish_video()
         if save_this:
             active_viewer.save(env, plot_dir / '{:03d}_{}.png'.format(index+1, scenario))
         rows.append(dict(scenario=scenario, seed=seed, outcome=outcome, path_length=env.path_length,
@@ -175,11 +184,13 @@ def write_csv(path, rows):
 
 
 def run(level, args, profile, scenarios, build_task):
-    if args.render == 'off' and not args.save_plots:
+    save_video = args.save_video == 'on'
+    if args.render == 'off' and not args.save_plots and not save_video:
         return _run(level, args, profile, scenarios, build_task, viewer=None)
     from viewer import Sim2DViewer
 
-    viewer = Sim2DViewer(interactive=args.render == 'on', save_after_close=bool(args.save_plots))
+    viewer = Sim2DViewer(interactive=args.render == 'on',
+                         save_after_close=bool(args.save_plots) or save_video, save_video=save_video)
     try:
         return _run(level, args, profile, scenarios, build_task, viewer)
     finally:
@@ -210,7 +221,8 @@ def _run(level, args, profile, scenarios, build_task, viewer):
             policy = StudentPolicy(level, args.device, saved)
             action = policy.action
         metrics, rows = evaluate(test_task, tasks, action, args.eval_actor, level=level, viewer=viewer,
-                                 training_step=training_step, save_plots=args.save_plots, plot_dir=output/'plots')
+                                 training_step=training_step, save_plots=args.save_plots, plot_dir=output/'plots',
+                                 video_dir=output/'videos' if args.save_video == 'on' else None)
         write_csv(output/'evaluation.csv', [metrics])
         write_csv(output/'tasks.csv', rows)
         return output
